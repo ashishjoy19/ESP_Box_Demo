@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include "ui_kavach.h"
+#include "app_sr_handler.h"
 #include "lvgl.h"
 #include "esp_log.h"
 #include "bsp_board.h"
@@ -47,18 +48,22 @@ static void apply_voice_mode(void);
 static void alert_flash_restore_cb(lv_timer_t *timer);
 static void alert_flash_poll_cb(lv_timer_t *timer);
 
-#define COLOR_BG       0xECEFF1u
-#define COLOR_ALERT_FLASH 0xC62828u  /* red */
-#define COLOR_CARD     0xFFFFFFu
-#define COLOR_TEXT     0x1565C0u
-#define COLOR_TEXT_DIM 0x455A64u
-#define COLOR_CLOCK    0x0D47A1u
+/* Dark theme with teal accent: readable and visually distinct. */
+#define COLOR_BG            0x1A2332u   /* dark blue-grey background */
+#define COLOR_ALERT_FLASH   0x9B0000u   /* deep red for alerts */
+#define COLOR_CARD          0x243447u   /* card: slightly lighter than bg */
+#define COLOR_CARD_BORDER   0x26A69Au   /* teal accent border */
+#define COLOR_ACCENT        0x4DD0E1u   /* bright cyan for highlights */
+#define COLOR_TEXT          0xFFFFFFu   /* primary text */
+#define COLOR_TEXT_DIM      0xB0BEC5u   /* secondary: soft grey, still readable */
+#define COLOR_CLOCK         0x4DD0E1u   /* time in cyan – stands out, not harsh */
+#define COLOR_TITLE         0x80DEEAu   /* title: light cyan */
 
 static const uint32_t light_colors[KAVACH_LIGHT_MAX] = {
-    [KAVACH_LIGHT_IDLE]       = 0x78909C,
-    [KAVACH_LIGHT_LISTENING]  = 0x2E7D32,
-    [KAVACH_LIGHT_COMMAND_OK] = 0x1565C0,
-    [KAVACH_LIGHT_ALERT]      = 0xC62828,
+    [KAVACH_LIGHT_IDLE]       = 0x78909Cu,  /* blue-grey */
+    [KAVACH_LIGHT_LISTENING]  = 0x69F0AEu,  /* bright teal-green */
+    [KAVACH_LIGHT_COMMAND_OK] = 0x40C4FFu,  /* bright cyan-blue */
+    [KAVACH_LIGHT_ALERT]      = 0xFF5252u,  /* bright red */
 };
 
 void kavach_ui_set_voice_mode(bool voice_mode)
@@ -151,7 +156,7 @@ void kavach_ui_start(void)
     g_title_label = lv_label_create(scr);
     lv_label_set_text_static(g_title_label, "Kavach");
     lv_obj_set_style_text_font(g_title_label, &font_en_24, LV_PART_MAIN);
-    lv_obj_set_style_text_color(g_title_label, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
+    lv_obj_set_style_text_color(g_title_label, lv_color_hex(COLOR_TITLE), LV_PART_MAIN);
 
     /* Time panel – size/position set by mode */
     g_time_panel = lv_obj_create(scr);
@@ -160,8 +165,9 @@ void kavach_ui_start(void)
     lv_obj_set_style_radius(g_time_panel, 16, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(g_time_panel, 12, LV_PART_MAIN);
     lv_obj_set_style_shadow_color(g_time_panel, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_shadow_opa(g_time_panel, LV_OPA_10, LV_PART_MAIN);
-    lv_obj_set_style_border_width(g_time_panel, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(g_time_panel, LV_OPA_20, LV_PART_MAIN);
+    lv_obj_set_style_border_width(g_time_panel, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_color(g_time_panel, lv_color_hex(COLOR_CARD_BORDER), LV_PART_MAIN);
 
     g_time_label = lv_label_create(g_time_panel);
     lv_label_set_text_static(g_time_label, "--:--");
@@ -192,8 +198,9 @@ void kavach_ui_start(void)
     lv_obj_set_style_radius(g_temp_card, 12, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(g_temp_card, 6, LV_PART_MAIN);
     lv_obj_set_style_shadow_color(g_temp_card, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_shadow_opa(g_temp_card, LV_OPA_10, LV_PART_MAIN);
-    lv_obj_set_style_border_width(g_temp_card, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(g_temp_card, LV_OPA_20, LV_PART_MAIN);
+    lv_obj_set_style_border_width(g_temp_card, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_color(g_temp_card, lv_color_hex(COLOR_CARD_BORDER), LV_PART_MAIN);
     lv_obj_set_scrollbar_mode(g_temp_card, LV_SCROLLBAR_MODE_OFF);
 
     g_temp_label = lv_label_create(g_temp_card);
@@ -215,8 +222,9 @@ void kavach_ui_start(void)
     lv_obj_set_style_radius(g_hum_card, 12, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(g_hum_card, 6, LV_PART_MAIN);
     lv_obj_set_style_shadow_color(g_hum_card, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_shadow_opa(g_hum_card, LV_OPA_10, LV_PART_MAIN);
-    lv_obj_set_style_border_width(g_hum_card, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(g_hum_card, LV_OPA_20, LV_PART_MAIN);
+    lv_obj_set_style_border_width(g_hum_card, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_color(g_hum_card, lv_color_hex(COLOR_CARD_BORDER), LV_PART_MAIN);
     lv_obj_set_scrollbar_mode(g_hum_card, LV_SCROLLBAR_MODE_OFF);
 
     g_hum_label = lv_label_create(g_hum_card);
@@ -268,6 +276,19 @@ static void alert_flash_restore_cb(lv_timer_t *timer)
     if (overlay) {
         lv_obj_del(overlay);
     }
+    lv_timer_del(timer);
+}
+
+/* Gas overlay dismiss: stop alarm audio, remove overlay, return to clock mode. */
+static void gas_alert_restore_cb(lv_timer_t *timer)
+{
+    sr_handler_stop_gas_alarm();  /* stop gas_alarm.wav so it only plays while screen is up */
+    lv_obj_t *overlay = (lv_obj_t *)timer->user_data;
+    if (overlay) {
+        lv_obj_del(overlay);
+    }
+    g_voice_mode = false;
+    apply_clock_mode();
     lv_timer_del(timer);
 }
 
@@ -324,34 +345,35 @@ static void alert_flash_poll_cb(lv_timer_t *timer)
         lv_obj_clear_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_move_foreground(overlay);
 
+#define GAS_LABEL_W 220
         lv_obj_t *title = lv_label_create(overlay);
         lv_label_set_text_static(title, "GAS LEAK!");
         lv_obj_set_style_text_font(title, &font_en_bold_36, LV_PART_MAIN);
         lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
         lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-        lv_obj_set_width(title, OVERLAY_LABEL_MAX_W);
+        lv_obj_set_width(title, GAS_LABEL_W);
         lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
-        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 40);
+        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 24);
 
         lv_obj_t *msg = lv_label_create(overlay);
         lv_label_set_text_static(msg, "Clear the kitchen");
-        lv_obj_set_style_text_font(msg, &font_en_bold_36, LV_PART_MAIN);
+        lv_obj_set_style_text_font(msg, &font_en_24, LV_PART_MAIN);
         lv_obj_set_style_text_color(msg, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
         lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-        lv_obj_set_width(msg, OVERLAY_LABEL_MAX_W);
+        lv_obj_set_width(msg, GAS_LABEL_W);
         lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
-        lv_obj_align(msg, LV_ALIGN_CENTER, 0, -8);
+        lv_obj_align(msg, LV_ALIGN_CENTER, 0, -4);
 
         lv_obj_t *sub = lv_label_create(overlay);
         lv_label_set_text_static(sub, "Ventilate now! Open windows.");
         lv_obj_set_style_text_font(sub, &font_en_24, LV_PART_MAIN);
-        lv_obj_set_style_text_color(sub, lv_color_hex(0xFFCDD2), LV_PART_MAIN);
+        lv_obj_set_style_text_color(sub, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
         lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-        lv_obj_set_width(sub, OVERLAY_LABEL_MAX_W);
+        lv_obj_set_width(sub, GAS_LABEL_W);
         lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
-        lv_obj_align(sub, LV_ALIGN_CENTER, 0, 30);
+        lv_obj_align(sub, LV_ALIGN_CENTER, 0, 28);
 
-        lv_timer_t *restore = lv_timer_create(alert_flash_restore_cb, 3000, overlay);
+        lv_timer_t *restore = lv_timer_create(gas_alert_restore_cb, 3000, overlay);
         lv_timer_set_repeat_count(restore, 1);
         return;
     }
@@ -397,7 +419,7 @@ static void alert_flash_poll_cb(lv_timer_t *timer)
     lv_obj_t *sub = lv_label_create(overlay);
     lv_label_set_text_static(sub, "Help has been notified");
     lv_obj_set_style_text_font(sub, &font_en_24, LV_PART_MAIN);
-    lv_obj_set_style_text_color(sub, lv_color_hex(0xFFCDD2), LV_PART_MAIN);
+    lv_obj_set_style_text_color(sub, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
     lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_set_width(sub, OVERLAY_LABEL_MAX_W);
     lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);

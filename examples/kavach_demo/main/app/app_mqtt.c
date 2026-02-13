@@ -10,6 +10,7 @@
 #include "mqtt_client.h"
 #include "bsp_board.h"
 #include "app_mqtt.h"
+#include "app_sr_handler.h"
 #include "gui/ui_kavach.h"
 
 static const char *TAG = "mqtt";
@@ -99,9 +100,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             gas_buf[copy_len] = '\0';
             if (strstr(gas_buf, "LEAK") != NULL) {
                 ESP_LOGW(TAG, "Gas leak alert received: %s", gas_buf);
-                kavach_ui_set_status_async("GAS LEAK! Clear the kitchen - ventilate now!");
-                kavach_ui_set_light_async(KAVACH_LIGHT_ALERT);
-                kavach_ui_trigger_gas_leak_alert();
+                kavach_ui_trigger_gas_leak_alert();  /* full-screen; dismiss returns to clock */
+                sr_handler_play_gas_alarm();        /* play gas_alarm.wav from spiffs */
             }
         }
         break;

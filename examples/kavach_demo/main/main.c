@@ -7,7 +7,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
-#include "bsp_storage.h"
 #include "settings.h"
 #include "app_sr.h"
 #include "app_wifi_simple.h"
@@ -17,7 +16,6 @@
 #include "gui/ui_kavach.h"
 #include "bsp_board.h"
 #include "bsp/esp-bsp.h"
-#include "bsp_storage.h"
 
 static const char *TAG = "main";
 
@@ -89,10 +87,7 @@ void app_main(void)
     }
 
     bsp_spiffs_mount();
-    /* Mount SD card so /sdcard/ voice files (beep.wav, echo_en_ok.wav, etc.) can be used */
-    if (bsp_sdcard_init_default() != ESP_OK) {
-        ESP_LOGI(TAG, "SD card not mounted; using SPIFFS for voice files if present");
-    }
+    /* Voice WAVs: use /spiffs/ or /storage/ (this board BSP has no SD card driver; put beep.wav, echo_en_ok.wav in SPIFFS) */
     bsp_i2c_init();
 
     bsp_display_cfg_t cfg = {

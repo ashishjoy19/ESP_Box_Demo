@@ -83,6 +83,20 @@ static const char *confirm_suffix_cn[] = { "ok", "alerted", "calling", "help" };
 static const char *wav_prefixes[] = { "/sdcard/", "/spiffs/", "/storage/" };
 #define WAV_PREFIX_NUM (sizeof(wav_prefixes) / sizeof(wav_prefixes[0]))
 
+/* Playback request: run in a separate task so SR handler and AFE feed are not blocked. */
+typedef struct {
+    bool is_beep;
+    bool is_gas_alarm;
+    confirm_type_t confirm_type;
+} play_req_t;
+
+#define PLAY_QUEUE_LEN  4
+static QueueHandle_t s_play_queue = NULL;
+static TaskHandle_t s_play_task_handle = NULL;
+static bool s_play_task_created = false;
+/** Set by UI when gas alert overlay is dismissed; run_gas_alarm_playback checks this and stops. */
+static volatile bool s_gas_alert_dismissed = false;
+
 /* Play a WAV file by path. Returns true if played, false if file missing/invalid. */
 static bool play_wav_by_path(const char *path)
 {
@@ -124,8 +138,51 @@ static bool play_wav_by_path(const char *path)
         return false;
     }
 
+    /* Do NOT reconfigure codec sample rate: AFE capture runs at 16 kHz. Changing it causes
+     * I2S conflict ("Pending out channel for in channel running") and "rb_out slow" / crash.
+     * Only play 16 kHz WAVs so we leave the codec at 16 kHz. */
+    if (sample_rate != 16000) {
+        ESP_LOGW(TAG, "Skip %s: need 16 kHz WAV (file is %lu Hz). Re-export as 16 kHz.", path, (unsigned long)sample_rate);
+        heap_caps_free(buf);
+        return false;
+    }
+    if (bits_per_sample != 16) {
+        ESP_LOGW(TAG, "Skip %s: need 16-bit WAV (file is %u-bit).", path, (unsigned)bits_per_sample);
+        heap_caps_free(buf);
+        return false;
+    }
+
+    /* I2S/codec often runs at 48 kHz. Our WAV is 16 kHz; if we send it raw, it plays 3x fast.
+     * Upsample 16k -> 48k with linear interpolation so it sounds natural (not blocky/creepy). */
+    const unsigned int upsample_factor = 3;
+    size_t num_in = pcm_len / 2;
+    size_t num_out = num_in * upsample_factor;
+    size_t out_len = num_out * 2;
+    uint8_t *out_buf = heap_caps_malloc(out_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out_buf) {
+        out_buf = heap_caps_malloc(out_len, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (out_buf) {
+        for (size_t o_samp = 0; o_samp < num_out; o_samp++) {
+            size_t idx = o_samp / upsample_factor;
+            unsigned int frac = o_samp % upsample_factor;
+            int16_t v0 = (int16_t)((uint16_t)pcm[idx * 2] | ((uint16_t)pcm[idx * 2 + 1] << 8));
+            int16_t v1 = (idx + 1 < num_in)
+                         ? (int16_t)((uint16_t)pcm[(idx + 1) * 2] | ((uint16_t)pcm[(idx + 1) * 2 + 1] << 8))
+                         : v0;
+            int32_t interp = (v0 * (int32_t)(upsample_factor - frac) + v1 * (int32_t)frac) / (int32_t)upsample_factor;
+            if (interp > 32767) {
+                interp = 32767;
+            } else if (interp < -32768) {
+                interp = -32768;
+            }
+            uint16_t u = (uint16_t)(int16_t)interp;
+            out_buf[o_samp * 2] = (uint8_t)(u & 0xff);
+            out_buf[o_samp * 2 + 1] = (uint8_t)(u >> 8);
+        }
+    }
+
     bsp_codec_volume_set(100, NULL);
-    bsp_codec_set_fs(sample_rate, (uint32_t)bits_per_sample, I2S_SLOT_MODE_STEREO);
     bsp_codec_mute_set(true);
     vTaskDelay(pdMS_TO_TICKS(20));
     bsp_codec_mute_set(false);
@@ -133,7 +190,13 @@ static bool play_wav_by_path(const char *path)
 
     s_echo_playing = true;
     size_t written = 0;
-    bsp_i2s_write((char *)pcm, pcm_len, &written, portMAX_DELAY);
+    if (out_buf) {
+        esp_err_t err = bsp_i2s_write((char *)out_buf, out_len, &written, portMAX_DELAY);
+        heap_caps_free(out_buf);
+        (void)err;
+    } else {
+        bsp_i2s_write((char *)pcm, pcm_len, &written, portMAX_DELAY);
+    }
     s_echo_playing = false;
 
     vTaskDelay(pdMS_TO_TICKS(30));
@@ -142,12 +205,9 @@ static bool play_wav_by_path(const char *path)
     return true;
 }
 
-/* Play short beep when wake word (e.g. Alexa) is detected. Tries SD then SPIFFS. */
-static void play_wake_beep(void)
+/* Run wake beep playback (called from playback task only). */
+static void run_wake_beep_playback(void)
 {
-#if !KAVACH_VOICE_CONFIRM
-    return;
-#endif
     static const char *beep_names[] = { "beep.wav", "wake.wav" };
     for (size_t n = 0; n < sizeof(beep_names) / sizeof(beep_names[0]); n++) {
         for (size_t i = 0; i < WAV_PREFIX_NUM; i++) {
@@ -159,16 +219,12 @@ static void play_wake_beep(void)
             }
         }
     }
-    ESP_LOGD(TAG, "No wake beep WAV found (add /sdcard/beep.wav for audio feedback)");
+    ESP_LOGW(TAG, "No wake beep WAV found. Add beep.wav to project spiffs/ folder and reflash (see spiffs/README.txt)");
 }
 
-/* Play confirmation WAV for command. Tries SD then SPIFFS; falls back to "ok" if specific file missing. */
-static void play_confirmation_wav(confirm_type_t type)
+/* Run confirmation WAV playback (called from playback task only). */
+static void run_confirm_playback(confirm_type_t type)
 {
-#if !KAVACH_VOICE_CONFIRM
-    (void)type;
-    return;
-#endif
     if (type >= CONFIRM_MAX) {
         type = CONFIRM_OK;
     }
@@ -185,7 +241,6 @@ static void play_confirmation_wav(confirm_type_t type)
             return;
         }
     }
-    /* Fallback to ok if type-specific file not found */
     if (type != CONFIRM_OK) {
         for (size_t i = 0; i < WAV_PREFIX_NUM; i++) {
             snprintf(path_used, sizeof(path_used), "%s", wav_prefixes[i]);
@@ -195,7 +250,187 @@ static void play_confirmation_wav(confirm_type_t type)
             }
         }
     }
-    ESP_LOGW(TAG, "Confirmation WAV not found (add e.g. /sdcard/echo_en_ok.wav for default OK)");
+    ESP_LOGW(TAG, "Confirmation WAV not found. Add echo_en_ok.wav (and beep.wav) to project spiffs/ folder and reflash");
+}
+
+#define GAS_ALARM_CHUNK  4096u
+
+/* Run gas alarm WAV with chunked write so we can stop when overlay is dismissed. */
+static void run_gas_alarm_playback(void)
+{
+    s_gas_alert_dismissed = false;
+    static const char *name = "gas_alarm.wav";
+    FILE *f = NULL;
+    char path[64];
+    for (size_t i = 0; i < WAV_PREFIX_NUM; i++) {
+        snprintf(path, sizeof(path), "%s%s", wav_prefixes[i], name);
+        f = fopen(path, "rb");
+        if (f) {
+            break;
+        }
+    }
+    if (!f) {
+        ESP_LOGW(TAG, "Gas alarm WAV not found. Add gas_alarm.wav (16 kHz, 16-bit) to spiffs/ folder.");
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize <= 44 || fsize > 128 * 1024) {
+        fclose(f);
+        return;
+    }
+    uint8_t *buf = heap_caps_malloc((size_t)fsize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        buf = heap_caps_malloc((size_t)fsize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!buf || fread(buf, 1, (size_t)fsize, f) != (size_t)fsize) {
+        if (buf) {
+            heap_caps_free(buf);
+        }
+        fclose(f);
+        return;
+    }
+    fclose(f);
+
+    uint8_t *pcm = NULL;
+    size_t pcm_len = 0;
+    uint32_t sample_rate = 16000;
+    uint16_t bits_per_sample = 16;
+    if (!wav_find_data(buf, (size_t)fsize, &pcm, &pcm_len, &sample_rate, &bits_per_sample) ||
+        sample_rate != 16000 || bits_per_sample != 16) {
+        heap_caps_free(buf);
+        return;
+    }
+
+    const unsigned int upsample_factor = 3;
+    size_t num_in = pcm_len / 2;
+    size_t num_out = num_in * upsample_factor;
+    size_t out_len = num_out * 2;
+    uint8_t *out_buf = heap_caps_malloc(out_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out_buf) {
+        out_buf = heap_caps_malloc(out_len, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!out_buf) {
+        heap_caps_free(buf);
+        return;
+    }
+    for (size_t o_samp = 0; o_samp < num_out; o_samp++) {
+        size_t idx = o_samp / upsample_factor;
+        unsigned int frac = o_samp % upsample_factor;
+        int16_t v0 = (int16_t)((uint16_t)pcm[idx * 2] | ((uint16_t)pcm[idx * 2 + 1] << 8));
+        int16_t v1 = (idx + 1 < num_in)
+                     ? (int16_t)((uint16_t)pcm[(idx + 1) * 2] | ((uint16_t)pcm[(idx + 1) * 2 + 1] << 8))
+                     : v0;
+        int32_t interp = (v0 * (int32_t)(upsample_factor - frac) + v1 * (int32_t)frac) / (int32_t)upsample_factor;
+        if (interp > 32767) {
+            interp = 32767;
+        } else if (interp < -32768) {
+            interp = -32768;
+        }
+        uint16_t u = (uint16_t)(int16_t)interp;
+        out_buf[o_samp * 2] = (uint8_t)(u & 0xff);
+        out_buf[o_samp * 2 + 1] = (uint8_t)(u >> 8);
+    }
+    heap_caps_free(buf);
+
+    bsp_codec_volume_set(100, NULL);
+    bsp_codec_mute_set(true);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    bsp_codec_mute_set(false);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    s_echo_playing = true;
+
+    for (size_t offset = 0; offset < out_len && !s_gas_alert_dismissed; offset += GAS_ALARM_CHUNK) {
+        size_t chunk = (out_len - offset) < GAS_ALARM_CHUNK ? (out_len - offset) : GAS_ALARM_CHUNK;
+        size_t written = 0;
+        bsp_i2s_write((char *)out_buf + offset, chunk, &written, portMAX_DELAY);
+    }
+
+    s_echo_playing = false;
+    vTaskDelay(pdMS_TO_TICKS(30));
+    bsp_codec_volume_set(settings_get_parameter()->volume, NULL);
+    heap_caps_free(out_buf);
+    ESP_LOGI(TAG, "Gas alarm %s", s_gas_alert_dismissed ? "stopped (alert dismissed)" : "played");
+}
+
+/* Dedicated task: plays WAVs so SR handler and AFE feed task are not blocked (avoids "rb_out slow" / crash). */
+static void playback_task(void *pvParam)
+{
+    (void)pvParam;
+    play_req_t req;
+    for (;;) {
+        if (xQueueReceive(s_play_queue, &req, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (req.is_gas_alarm) {
+            run_gas_alarm_playback();
+        } else if (req.is_beep) {
+            run_wake_beep_playback();
+        } else {
+            run_confirm_playback(req.confirm_type);
+        }
+    }
+}
+
+/* Ensure playback queue and task exist (lazy init from SR handler task). */
+static void ensure_playback_task(void)
+{
+    if (s_play_task_created) {
+        return;
+    }
+    if (s_play_queue == NULL) {
+        s_play_queue = xQueueCreate(PLAY_QUEUE_LEN, sizeof(play_req_t));
+    }
+    if (s_play_queue != NULL && s_play_task_handle == NULL) {
+        BaseType_t ok = xTaskCreatePinnedToCore(playback_task, "wav_play", 4 * 1024, NULL, 4, &s_play_task_handle, 0);
+        if (ok == pdPASS) {
+            s_play_task_created = true;
+        }
+    }
+}
+
+/* Post wake beep to playback task and return immediately (no blocking of SR/AFE). */
+static void play_wake_beep(void)
+{
+#if !KAVACH_VOICE_CONFIRM
+    return;
+#endif
+    ensure_playback_task();
+    play_req_t req = { .is_beep = true, .is_gas_alarm = false, .confirm_type = CONFIRM_OK };
+    if (s_play_queue != NULL) {
+        xQueueSend(s_play_queue, &req, 0);
+    }
+}
+
+/* Post confirmation WAV to playback task and return immediately. */
+static void play_confirmation_wav(confirm_type_t type)
+{
+#if !KAVACH_VOICE_CONFIRM
+    (void)type;
+    return;
+#endif
+    ensure_playback_task();
+    play_req_t req = { .is_beep = false, .is_gas_alarm = false, .confirm_type = type };
+    if (s_play_queue != NULL) {
+        xQueueSend(s_play_queue, &req, 0);
+    }
+}
+
+/** Play gas alarm WAV (spiffs/gas_alarm.wav) when gas leak is detected. Safe to call from any task. */
+void sr_handler_play_gas_alarm(void)
+{
+    ensure_playback_task();
+    play_req_t req = { .is_beep = false, .is_gas_alarm = true, .confirm_type = CONFIRM_OK };
+    if (s_play_queue != NULL) {
+        xQueueSend(s_play_queue, &req, 0);
+    }
+}
+
+/** Stop gas alarm playback (call when gas alert overlay is dismissed). */
+void sr_handler_stop_gas_alarm(void)
+{
+    s_gas_alert_dismissed = true;
 }
 
 void sr_handler_task(void *pvParam)
